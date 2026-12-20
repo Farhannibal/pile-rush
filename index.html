@@ -143,6 +143,7 @@ th{color:var(--dim);font-weight:500;font-size:13px}
         <li><b>Scoring:</b> +1 for every card you played to the middle, −2 for every card left in your stash.</li>
       </ol>
     </div>
+    <p class="small" id="ver" style="text-align:center;margin-top:18px"></p>
   </div>
 </section>
 
@@ -219,7 +220,7 @@ let hostSeen=false,hostLostT=0,cdStart=0,lastPh='';
 const shakes=new Map();
 
 let toastT;
-function toast(t){const el=$('toast');el.textContent=t;el.classList.add('on');clearTimeout(toastT);toastT=setTimeout(()=>el.classList.remove('on'),2600)}
+function toast(t){const el=$('toast');el.textContent=t;el.classList.add('on');clearTimeout(toastT);toastT=setTimeout(()=>el.classList.remove('on'),t.length>70?6000:2600)}
 function show(id){for(const s of document.querySelectorAll('.screen'))s.classList.toggle('on',s.id===id);window.scrollTo(0,0)}
 
 // ---------- private card logic (shared by me and bots) ----------
@@ -407,7 +408,9 @@ async function goOnline(asHost,c){
   catch(e){
     $('b-create').disabled=$('b-join').disabled=false;note.textContent=READY;
     if(asHost&&e&&e.code==='unavailable-id'){goOnline(true,newCode());return}
-    toast(e&&e.code==='peer-unavailable'?'No game found with code '+c+'. Check the code, and that the host still has the game open.':'Could not reach the game server. Check your internet and try again.');
+    const st=e&&e.status?' Relays: '+e.status+'.':'';
+    toast(e&&e.code==='peer-unavailable'?'No game found with code '+c+'. Check the code, and that the host still has the game open.'+st:'Could not reach the game server. Check your internet and try again.'+st);
+    setTimeout(()=>{note.textContent='Last try: '+(e&&e.code||'error')+'.'+st+' (version '+VERSION+')'},0);
     nr=null;code='';return;
   }
   $('b-create').disabled=$('b-join').disabled=false;note.textContent=READY;
@@ -449,7 +452,7 @@ function render(){
     const seats=G?G.seats:[];
     put('l-players',seats.map((s,i)=>`<li><span class="dot" style="--sc:${SEATC[i]}"></span>${esc(s.p===pid?myName()+' (you)':s.n)}${i===0?' <span class="small">· host</span>':''}</li>`).join('')||'<li class="small">Looking for the game…</li>');
     $('l-help').textContent=isHost?(seats.length<2?'Tell your friend to open Pile Rush, tap Join and enter this code.':'Everyone in? Deal when ready.'):(G?'Waiting for the host to deal…':'Looking for game '+code+'…');
-    $('l-diag').textContent=(lobbyMode?'Shared-room mode':'Private-room mode')+(nr&&nr.connected&&!nr.connected()?' · not connected':' · connected')+(lastErr?' · '+lastErr:'');
+    $('l-diag').textContent='Version '+VERSION+' · Relays: '+(nr&&nr.status?nr.status():'')+(lastErr?' · '+lastErr:'');
     $('b-start').hidden=!isHost;$('b-start').disabled=seats.length<2;
     return;
   }
@@ -539,101 +542,124 @@ $('b-leave2').addEventListener('click',leave);
 const note=$('onl-note');
 let roomTried=false;
 setTimeout(()=>{if(!room&&!roomTried)note.textContent='Still connecting… you can play bots meanwhile.'},5000);
+const VERSION='3';
+$('ver').textContent='Version '+VERSION;
 const READY='Create a game and send your friend the 4-letter code, or join with a code you were given.';
 room=window.mqtt?makeRoom():null;roomTried=true;
 if(room){note.textContent=READY;$('b-create').disabled=false;$('b-join').disabled=false}
 else note.textContent='Online play could not load. Check your internet and reload. You can still play the bots.';
 
-// ---------- online "room" over a public MQTT relay ----------
-// Both phones only make an outgoing secure WebSocket connection, so it works on mobile data and most Wi-Fi.
-// The host's phone runs the game and relays everyone's state. Mimics a tiny presence API:
-// presence(patch), onPeers(fn), peers(), connected(), leave().
+// ---------- online "room" over public MQTT relays ----------
+// Phones only make outgoing secure WebSocket connections. The host posts the game on EVERY relay it can
+// reach; a joiner uses whichever relay answers for the code. The host's phone runs the game and relays
+// everyone's state. Mimics a tiny presence API: presence(patch), onPeers(fn), peers(), connected(), status(), leave().
 function makeRoom(){
   const qs=new URLSearchParams(location.search);
-  const BROKERS=qs.get('mq')?[qs.get('mq')]:['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt'];
+  const BROKERS=qs.get('mq')?qs.get('mq').split(',').map((u,i)=>['Test'+(i+1),u]):[['EMQX','wss://broker.emqx.io:8084/mqtt'],['HiveMQ','wss://broker.hivemq.com:8884/mqtt']];
   const rid=()=>Math.random().toString(36).slice(2,10);
   const enc=o=>JSON.stringify(o);
   const dec=b=>{try{const t=b.toString();return t?JSON.parse(t):null}catch(e){return null}};
   const connect=(url,opts)=>new Promise((res,rej)=>{
-    let c;try{c=mqtt.connect(url,{keepalive:20,reconnectPeriod:2000,connectTimeout:7000,clean:true,...opts})}catch(e){rej(e);return}
+    let c;try{c=mqtt.connect(url,{keepalive:15,reconnectPeriod:1500,connectTimeout:7000,clean:true,...opts})}catch(e){rej(e);return}
     const t=setTimeout(()=>{try{c.end(true)}catch(e){}rej({type:'timeout'})},8000);
     c.once('connect',()=>{clearTimeout(t);res(c)});
   });
-  return {join(name,asHost){return new Promise(async(res,rej)=>{
-    const T='pilerush/v2/'+name,me={},ls=new Set(),k=rid();
-    let pres=new Map(),seen=new Map(),list=[],up=false,cli=null,lastD=0,hb=0,bt=0,done=false;
+  return {join(name,asHost){return new Promise((res,rej)=>{
+    const T='pilerush/v3/'+name,me={},ls=new Set(),k=rid();
+    const st=BROKERS.map(([n])=>({n,s:'…'}));          // per-relay status for diagnostics
+    const status=()=>st.map(x=>x.n+' '+x.s).join(', ');
+    let pres=new Map(),seen=new Map(),list=[],cli=null,lastD=0,hb=0,bt=0,done=false,left=false;
+    const conns=[];                                      // host: every connected relay
     const fire=()=>{const p=peersArr();for(const f of ls)try{f({peers:p})}catch(e){console.error(e)}};
     const peersArr=()=>asHost
       ?[{peer:'host',isMe:true,sameTab:true,kind:'viewer',presence:me},...[...pres].map(([q,v])=>({peer:q,isMe:false,sameTab:false,kind:'viewer',presence:v}))]
       :list.map(e=>({peer:e.k,isMe:e.k===k,sameTab:e.k===k,kind:'viewer',presence:e.p}));
-    const pubList=()=>{if(cli&&cli.connected)cli.publish(T+'/d',enc({t:'l',l:[{k:'host',p:me},...[...pres].map(([q,p])=>({k:q,p}))]}))};
+    const pubAll=(t,m,o)=>{for(const c of conns)if(c.connected)try{c.publish(t,m,o)}catch(e){}};
+    const pubList=()=>pubAll(T+'/d',enc({t:'l',l:[{k:'host',p:me},...[...pres].map(([q,p])=>({k:q,p}))]}));
     const bcast=()=>{if(!bt)bt=setTimeout(()=>{bt=0;pubList()},50)};
     const sendMe=()=>{if(cli&&cli.connected)cli.publish(T+'/u',enc({t:'p',k,p:me}))};
+    const announce=(c,retain=true)=>{try{c.publish(T+'/h',enc({id:k,v:3}),{retain})}catch(e){}};
+    const wake=()=>{                                    // phone came back from another app / lock screen
+      if(document.visibilityState!=='visible'||left)return;
+      for(const c of (asHost?conns:cli?[cli]:[])){if(!c.connected){try{c.reconnect()}catch(e){}}else if(asHost)announce(c)}
+      if(asHost)pubList();else sendMe();
+    };
+    document.addEventListener('visibilitychange',wake);
+    addEventListener('pageshow',wake);
     const api={
       presence(patch){for(const [q,v] of Object.entries(patch)){if(v===null)delete me[q];else me[q]=v}
         if(asHost)bcast();else sendMe();return Promise.resolve()},
       onPeers(f){ls.add(f);setTimeout(fire,0);return()=>ls.delete(f)},
       peers:peersArr,
-      connected:()=>up,
-      leave(){ls.clear();clearInterval(hb);
-        try{if(asHost)cli.publish(T+'/h','',{retain:true});else cli.publish(T+'/u',enc({t:'bye',k}))}catch(e){}
-        setTimeout(()=>{try{cli.end()}catch(e){}},300);return Promise.resolve()}
+      connected:()=>asHost?conns.some(c=>c.connected):!!(cli&&cli.connected),
+      status,
+      leave(){left=true;ls.clear();clearInterval(hb);document.removeEventListener('visibilitychange',wake);removeEventListener('pageshow',wake);
+        if(asHost)pubAll(T+'/h','',{retain:true});else if(cli)try{cli.publish(T+'/u',enc({t:'bye',k}))}catch(e){}
+        setTimeout(()=>{for(const c of asHost?conns:cli?[cli]:[])try{c.end()}catch(e){}},300);return Promise.resolve()}
     };
-    const finish=()=>{done=true;res(api)};
-    const fail=code=>{if(done)return;done=true;clearInterval(hb);try{cli&&cli.end(true)}catch(e){}rej({code})};
+    const fail=code=>{if(done)return;done=true;left=true;clearInterval(hb);for(const c of conns.concat(cli?[cli]:[]))try{c.end(true)}catch(e){}rej({code,status:status()})};
 
     if(asHost){
-      for(const url of BROKERS){
-        try{cli=await connect(url,{clientId:'prh_'+k,will:{topic:T+'/h',payload:'',retain:true,qos:0}});break}catch(e){cli=null}
-      }
-      if(!cli){fail('network');return}
-      // is this code already being hosted?
-      let taken=false;
-      const chk=(t,b)=>{if(t===T+'/h'){const d=dec(b);if(d&&d.id&&d.id!==k)taken=true}};
-      cli.on('message',chk);
-      cli.subscribe(T+'/h');
-      await new Promise(r=>setTimeout(r,900));
-      cli.removeListener('message',chk);
-      if(taken){fail('unavailable-id');return}
-      const announce=()=>cli.publish(T+'/h',enc({id:k,v:2}),{retain:true});
-      cli.unsubscribe(T+'/h');
-      cli.subscribe(T+'/u');announce();
-      cli.on('connect',()=>{up=true;announce();pubList()});   // after a reconnect
-      cli.on('offline',()=>{up=false});
-      cli.on('message',(t,b)=>{
-        if(t!==T+'/u')return;const d=dec(b);if(!d||typeof d.k!=='string'||d.k.length>16)return;
+      let checked=false,pending=BROKERS.length;
+      const onU=b=>{
+        const d=dec(b);if(!d||typeof d.k!=='string'||d.k.length>16)return;
         if(d.t==='bye'){pres.delete(d.k);seen.delete(d.k);bcast();fire();return}
         if(d.t==='p'&&d.p&&typeof d.p==='object'){const isNew=!pres.has(d.k);pres.set(d.k,d.p);seen.set(d.k,Date.now());bcast();fire();if(isNew)pubList()}
+      };
+      const serve=(c,i)=>{
+        conns.push(c);st[i].s='ok';
+        c.subscribe([T+'/u',T+'/q']);announce(c);
+        c.on('connect',()=>{st[i].s='ok';announce(c);pubList()});
+        c.on('offline',()=>{st[i].s='offline'});
+        c.on('message',(t,b)=>{if(t===T+'/q')announce(c,false);else if(t===T+'/u')onU(b)});
+      };
+      BROKERS.forEach(([n,url],i)=>{
+        connect(url,{clientId:'prh_'+k+i,will:{topic:T+'/h',payload:'',retain:true,qos:0}}).then(async c=>{
+          if(left){c.end(true);return}
+          if(!checked){                                  // first relay up: is this code already in use?
+            checked=true;let taken=false;
+            const chk=(t,b)=>{if(t===T+'/h'){const d=dec(b);if(d&&d.id&&d.id!==k)taken=true}};
+            c.on('message',chk);c.subscribe(T+'/h');c.publish(T+'/q','1');
+            await new Promise(r=>setTimeout(r,1000));
+            c.removeListener('message',chk);c.unsubscribe(T+'/h');
+            if(taken){fail('unavailable-id');c.end(true);return}
+            serve(c,i);
+            hb=setInterval(()=>{
+              const now=Date.now();let ch=false;
+              for(const [q,t] of seen)if(now-t>12000){seen.delete(q);pres.delete(q);ch=true}
+              pubList();if(ch)fire();
+            },2000);
+            done=true;res(api);
+          }else{
+            const go=()=>{if(left)c.end(true);else serve(c,i)};
+            if(done)go();else{const w=setInterval(()=>{if(done){clearInterval(w);go()}},200)}
+          }
+        }).catch(()=>{st[i].s='unreachable';if(--pending===0&&!checked)fail('network')});
       });
-      hb=setInterval(()=>{
-        const now=Date.now();let ch=false;
-        for(const [q,t] of seen)if(now-t>12000){seen.delete(q);pres.delete(q);ch=true}
-        pubList();if(ch)fire();
-      },2000);
-      up=true;finish();
     }else{
-      // look for the host on every relay at once and use the one that has it
-      const clients=[];let found=false;
-      const tm=setTimeout(()=>{if(!found){for(const c of clients)try{c.end(true)}catch(e){}fail(clients.length?'peer-unavailable':'network')}},9000);
-      BROKERS.forEach(url=>{
-        connect(url,{clientId:'prc_'+k+'_'+clients.length,will:{topic:T+'/u',payload:enc({t:'bye',k}),qos:0,retain:false}}).then(c=>{
+      const clients=[];let found=false,reached=0,pending=BROKERS.length,ping=0;
+      const tm=setTimeout(()=>{if(!found){clearInterval(ping);for(const c of clients)try{c.end(true)}catch(e){}fail(reached?'peer-unavailable':'network')}},12000);
+      BROKERS.forEach(([n,url],i)=>{
+        connect(url,{clientId:'prc_'+k+i,will:{topic:T+'/u',payload:enc({t:'bye',k}),qos:0,retain:false}}).then(c=>{
+          reached++;st[i].s='reached';
           if(found||done){c.end(true);return}
           clients.push(c);
           c.on('message',(t,b)=>{
             if(t===T+'/h'){const d=dec(b);
-              if(d&&d.id&&!found){found=true;clearTimeout(tm);cli=c;for(const o of clients)if(o!==c)try{o.end(true)}catch(e){}start()}
-              else if(!d&&cli===c){list=[];up=false;fire()}   // host announced it left
+              if(d&&d.id&&!found){found=true;st[i].s='game found';clearTimeout(tm);clearInterval(ping);cli=c;for(const o of clients)if(o!==c)try{o.end(true)}catch(e){}start()}
+              else if(!d&&cli===c){list=[];fire()}   // host announced it left
               return}
-            if(t===T+'/d'&&cli===c){const d=dec(b);if(d&&d.t==='l'&&Array.isArray(d.l)){lastD=Date.now();up=true;list=d.l.filter(e=>e&&typeof e.k==='string'&&e.p&&typeof e.p==='object');fire()}}
+            if(t===T+'/d'&&cli===c){const d=dec(b);if(d&&d.t==='l'&&Array.isArray(d.l)){lastD=Date.now();list=d.l.filter(e=>e&&typeof e.k==='string'&&e.p&&typeof e.p==='object');fire()}}
           });
-          c.subscribe(T+'/h');
-        }).catch(()=>{});
+          c.subscribe(T+'/h',()=>c.publish(T+'/q','1'));   // ask any host of this code to speak up
+        }).catch(()=>{st[i].s='unreachable';if(--pending===0&&!reached){clearTimeout(tm);fail('network')}});
       });
+      ping=setInterval(()=>{for(const c of clients)if(c.connected)try{c.publish(T+'/q','1')}catch(e){}},2000);
       const start=()=>{
         cli.subscribe(T+'/d');sendMe();lastD=Date.now();
         cli.on('connect',()=>{sendMe()});
-        hb=setInterval(()=>{sendMe();if(up&&Date.now()-lastD>10000){up=false;list=[];fire()}},2000);
-        finish();
+        hb=setInterval(()=>{sendMe();if(Date.now()-lastD>10000&&list.length){list=[];fire()}},2000);
+        done=true;res(api);
       };
     }
   })}};
