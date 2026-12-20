@@ -2,7 +2,7 @@
 
 A fast real-time card game for 2–6 players on phones (iPhone and Android) or computers. Everyone plays at the same time, racing to build shared center piles from 1 to 10 and to empty their own 10-card stash first.
 
-It's a single static web page. There's no server and no accounts: phones connect directly to each other over WebRTC using [PeerJS](https://peerjs.com) and its free public connection broker.
+It's a single static web page with no accounts and no server of its own. Phones talk through a free public MQTT relay over secure WebSockets (EMQX's public broker, with HiveMQ's as a fallback), using [MQTT.js](https://github.com/mqttjs/MQTT.js). Each phone only makes an outgoing connection, so it works on mobile data and most Wi-Fi. Game messages carry only nicknames and card plays, but public relays are public: don't put anything private in your nickname.
 
 ## Play
 
@@ -27,5 +27,5 @@ There's also a **Play vs bots** mode that works offline.
 ## Notes
 
 - The person who creates the game is the host. If the host closes the app or locks their phone for long, the game ends.
-- Files: `index.html` (the whole game), `peerjs.min.js` (PeerJS 1.5.5, MIT licence), plus icons and a web app manifest.
-- For local testing against your own PeerJS server: `index.html?ps=127.0.0.1:9000`.
+- Files: `index.html` (the whole game), `mqtt.min.js` (MQTT.js 5.17.0, MIT licence), plus icons and a web app manifest.
+- To use your own MQTT broker: `index.html?mq=wss://your-broker:port/mqtt`.
